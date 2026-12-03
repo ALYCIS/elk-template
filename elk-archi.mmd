@@ -1,0 +1,95 @@
+%% Galaxie — Datamart ELK
+%% Architecture du raccordement des référentiels groupe : d'Exadata aux index Elasticsearch
+%% Proposition du 3 décembre 2026, à valider en atelier.
+%% Les colonnes de jointure du modèle source ne sont pas toutes connues à ce jour.
+
+%%{init: {"flowchart": {"htmlLabels": true, "wrappingWidth": 560, "nodeSpacing": 55, "rankSpacing": 110, "curve": "basis"}} }%%
+
+flowchart LR
+
+%% ═══════════ 1 · LA SOURCE ═══════════
+subgraph SRC["1 · EXADATA — schéma REFERENTIELS_GROUPE<br/>source de vérité · modèle relationnel · 13 tables"]
+  direction TB
+  TAPP["APPLICATIONS<br/>APPLICATION · APPLICATION_SLA<br/>HEBERGEMENT_DECLARATIF + liaison"]
+  TORG["ORGANISATIONS<br/>ORGANIZATION · PERSON"]
+  TSOC["SOCIÉTÉS<br/>SOCIETE_GROUPE"]
+  TSITE["SITES<br/>SITE · CAMPUS · SITE_LOCATION · CITY"]
+  TGEO["GÉOGRAPHIE PARTAGÉE<br/>COUNTRY · ZONE_GEOGRAPHIQUE"]
+end
+
+%% ═══════════ 2 · LES VUES ═══════════
+subgraph VUE["2 · VUES DE LECTURE — à créer côté BI<br/>une vue par référentiel, qui rend UNE LIGNE PAR OBJET"]
+  direction TB
+  VAPP["V_DATAMART_APPLICATION"]
+  VORG["V_DATAMART_ORGANISATION"]
+  VSOC["V_DATAMART_SOCIETE"]
+  VSITE["V_DATAMART_SITE"]
+end
+
+%% ═══════════ 3 · LE RACCORDEMENT ═══════════
+subgraph RAC["3 · RACCORDEMENT — outil à décider<br/>quatre chargements indépendants : lire, transformer, écrire"]
+  direction TB
+  CAPP["Chargement des applications"]
+  CORG["Chargement des organisations"]
+  CSOC["Chargement des sociétés"]
+  CSITE["Chargement des sites"]
+end
+
+%% ═══════════ 4 · LE DATAMART ═══════════
+subgraph ES["4 · ELASTICSEARCH 8.19 — cluster Theia<br/>un index par référentiel · un document JSON par objet"]
+  direction TB
+  IAPP["datamart-referentiel-application<br/>1 document = 1 application · identifiant = clé de l'application<br/>contient : SLA, hébergements déclaratifs, codes et libellés<br/>de ses trois organisations, libellé de sa société responsable"]
+  IORG["datamart-referentiel-organisation<br/>1 document = 1 organisation · identifiant = code NORSTAR<br/>contient : arborescence, libellés FR et EN,<br/>organisation parente, code du responsable"]
+  ISOC["datamart-referentiel-societe<br/>1 document = 1 société · identifiant = COMPANY_ID<br/>contient : dates de validité, indicateurs ITAM, pays, zone"]
+  ISITE["datamart-referentiel-site<br/>1 document = 1 site · identifiant = SITE_ID<br/>contient : campus, ville, pays, zone, coordonnées, datacenter"]
+end
+
+%% ═══════════ 5 · L'USAGE ═══════════
+KIB["5 · KIBANA<br/>recherche et tableaux de bord<br/>interroge les index en Query DSL ou ES QL"]
+
+%% ──────── Des tables vers les vues ────────
+TAPP -->|"jointures SQL"| VAPP
+TORG -->|"code et libellé recopiés<br/>dans la fiche application"| VAPP
+TSOC -->|"libellé recopié"| VAPP
+TORG -->|"jointures SQL"| VORG
+TSOC -->|"jointures SQL"| VSOC
+TGEO -->|"jointures SQL"| VSOC
+TSITE -->|"jointures SQL"| VSITE
+TGEO -->|"jointures SQL"| VSITE
+TSITE -.->|"POINT OUVERT : aucun lien<br/>application-site dans le modèle"| VAPP
+
+%% ──────── Des vues vers le raccordement ────────
+VAPP -->|"SELECT par paquets de 1000<br/>lignes relationnelles"| CAPP
+VORG -->|"SELECT par paquets de 1000<br/>lignes relationnelles"| CORG
+VSOC -->|"SELECT par paquets de 1000<br/>lignes relationnelles"| CSOC
+VSITE -->|"SELECT par paquets de 1000<br/>lignes relationnelles"| CSITE
+
+%% ──────── Du raccordement vers les index ────────
+CAPP -->|"documents JSON<br/>API _bulk, action index<br/>HTTPS port 9243"| IAPP
+CORG -->|"documents JSON<br/>API _bulk, action index<br/>HTTPS port 9243"| IORG
+CSOC -->|"documents JSON<br/>API _bulk, action index<br/>HTTPS port 9243"| ISOC
+CSITE -->|"documents JSON<br/>API _bulk, action index<br/>HTTPS port 9243"| ISITE
+
+%% ──────── Des index vers l'usage ────────
+IAPP --> KIB
+IORG --> KIB
+ISOC --> KIB
+ISITE --> KIB
+
+%% ──────── Panneau de lecture (note libre, volontairement non reliée) ────────
+REG["GALAXIE — DU RÉFÉRENTIEL GROUPE AU DATAMART<br/>Lecture de gauche à droite : les tables Exadata (1) sont assemblées par<br/>une vue qui rend une ligne par objet (2) ; cette ligne est lue par paquets<br/>et transformée (3) en un document JSON écrit dans un index (4), que les<br/>utilisateurs interrogent depuis Kibana (5). Un index est une collection<br/>de documents : une fiche autonome par objet, et non des tables liées.<br/><br/>RÈGLES DE CHARGEMENT<br/>Un seul index par référentiel, créé une fois pour toutes.<br/>Chaque rechargement, complet et périodique, se fait dans cet index.<br/>Chaque fiche porte l'identifiant de son objet : un rechargement<br/>remplace la fiche existante, sans jamais créer de doublon.<br/>Ordre imposé : organisations, sociétés et sites d'abord,<br/>applications ensuite, car leurs libellés y sont recopiés.<br/>POINT OUVERT : un objet retiré de la source garde sa fiche<br/>tant qu'aucun mécanisme ne vient la retirer.<br/><br/>VALEURS PROPOSÉES, À VALIDER<br/>Paquets de 1000 lignes, un chargement par jour hors heures ouvrées.<br/>Les deux se règlent séparément pour chaque référentiel."]
+
+%% ──────── Styles ────────
+classDef source fill:#eef2f7,stroke:#64748b,stroke-width:1px,color:#0f172a
+classDef vue fill:#f5f3ff,stroke:#7c3aed,stroke-width:1px,color:#0f172a
+classDef charge fill:#fff7ed,stroke:#ea580c,stroke-width:1px,color:#0f172a
+classDef index fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0f172a
+classDef usage fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#0f172a
+classDef regle fill:#fffbeb,stroke:#d97706,stroke-width:1px,color:#0f172a
+
+class TAPP,TORG,TSOC,TSITE,TGEO source
+class VAPP,VORG,VSOC,VSITE vue
+class CAPP,CORG,CSOC,CSITE charge
+class IAPP,IORG,ISOC,ISITE index
+class KIB usage
+class REG regle
