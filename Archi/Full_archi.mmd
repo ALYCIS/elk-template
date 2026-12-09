@@ -11,15 +11,15 @@ flowchart TB
 
     subgraph INTEG["Le composant d'intégration"]
       L["1. On écoute le topic en permanence<br/>Dès qu'un message arrive, on le prend.<br/>On ne fait que lire, avec notre propre<br/>groupe de consommateurs."]
-      Q["2. On met le message à l'abri<br/>On l'écrit tout de suite sur disque,<br/>puis on dit à Kafka qu'on l'a bien reçu.<br/>Si le composant tombe, rien n'est perdu :<br/>il repart de là au redémarrage.<br/>(Le disque est un volume persistant.)"]
+      Q["2. On ne perd aucun message<br/>On ne dit à Kafka qu'on a bien reçu<br/>qu'une fois le message en sécurité.<br/>Si le composant tombe avant,<br/>Kafka nous le redonne au redémarrage."]
       R["3. On sait où le ranger grâce à son type<br/>Core nous donne le type de l'objet,<br/>et le nom de l'index en découle :<br/>datamart-referentiel-application<br/>pour une application, par exemple.<br/>On ne décide rien nous-mêmes."]
       TR["Au passage, on note qu'on a traité<br/>ce message : son type, son identifiant,<br/>sa version, les dates."]
       E["4. On envoie la fiche à Elasticsearch<br/>avec son identifiant et son numéro de version.<br/>On envoie par petits paquets (API bulk),<br/>très vite après l'arrivée du message.<br/>Ce délai se règle selon le temps réel qu'on vise."]
       A{"5. Elasticsearch<br/>nous répond,<br/>fiche par fiche"}
       OK["Le plus souvent, tout va bien :<br/>la nouvelle fiche remplace l'ancienne."]
       W["Elasticsearch avait déjà plus récent (409) :<br/>il garde sa fiche et on ne fait rien.<br/>C'est normal, et c'est ce qui nous protège<br/>d'un message arrivé en retard (external_gte)."]
-      RT["Elasticsearch ne répond pas :<br/>on réessaie jusqu'à ce que ça passe.<br/>Le message attend à l'abri."]
-      FR["Elasticsearch refuse la fiche (400 ou 404) :<br/>un champ n'a pas le bon type, le type d'objet<br/>est inconnu, la version manque...<br/>On met la fiche de côté sur disque,<br/>dans un espace limité que l'on surveille."]
+      RT["Elasticsearch ne répond pas :<br/>on réessaie jusqu'à ce que ça passe.<br/>Le message n'est pas perdu."]
+      FR["Elasticsearch refuse la fiche (400 ou 404) :<br/>un champ n'a pas le bon type, le type d'objet<br/>est inconnu, la version manque...<br/>On met la fiche de côté,<br/>avec la raison du refus."]
       L2["Rejets venus d'Elasticsearch :<br/>on reprend les fiches refusées,<br/>avec la raison du refus et le message d'origine,<br/>et on les marque « origine : elasticsearch »."]
       L3["Rejets venus de Core :<br/>on les récupère tels quels,<br/>et on les marque « origine : core »."]
       L --> Q --> R --> E --> A
@@ -48,7 +48,7 @@ flowchart TB
       D["Les utilisateurs cherchent et consultent<br/>les référentiels dans des tableaux de bord.<br/>Une fiche est visible moins d'une seconde<br/>après son écriture."]
       X["Ils exportent en CSV.<br/>Quand il faut le détail d'un objet lié,<br/>on fait une jointure (LOOKUP JOIN)."]
       S["LE TABLEAU DE BORD QUALITÉ<br/>On y suit la fraîcheur (date du dernier message<br/>reçu, par référentiel), le volume écrit,<br/>et le taux de rejet par origine et par raison.<br/>On y vérifie aussi que rien ne s'est perdu :<br/>messages lus = écrits + rejetés + ignorés car plus anciens."]
-      AL["LES ALERTES<br/>On est prévenu quand plus aucun message n'arrive<br/>depuis trop longtemps, quand il y a trop de rejets,<br/>quand le volume est anormal, ou quand l'espace<br/>des rejets du composant est presque plein."]
+      AL["LES ALERTES<br/>On est prévenu quand plus aucun message n'arrive<br/>depuis trop longtemps, quand il y a trop de rejets,<br/>ou quand le volume est anormal."]
     end
 
     subgraph TRAIT["Qui corrige ?"]
@@ -119,7 +119,7 @@ flowchart TB
   subgraph NOTES["À SAVOIR"]
     direction LR
     N4["QUI CONTRÔLE QUOI ?<br/>Core vérifie le format et choisit le type d'objet.<br/>On ne refait pas ce travail.<br/>Si un message anormal passe quand même,<br/>Elasticsearch le refuse et il finit dans nos rejets :<br/>le composant n'a le droit d'écrire<br/>que dans les quatre alias."]
-    N2["ET SI LE COMPOSANT TOMBE ?<br/>Au redémarrage, il reprend ce qu'il avait mis à l'abri.<br/>Au pire, on relit Kafka. C'est sans danger :<br/>la fiche entière remplace l'ancienne,<br/>et la version écarte ce qui est plus ancien."]
+    N2["ET SI LE COMPOSANT TOMBE ?<br/>Au redémarrage, Kafka lui redonne les messages<br/>qu'il n'avait pas fini de traiter.<br/>Un message reçu deux fois est sans danger :<br/>la fiche entière remplace l'ancienne,<br/>et la version écarte ce qui est plus ancien."]
     N4 ~~~ N2
   end
 
