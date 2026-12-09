@@ -13,23 +13,25 @@ flowchart TB
       L["1. On écoute le topic en permanence<br/>Dès qu'un message arrive, on le prend.<br/>On ne fait que lire, avec notre propre<br/>groupe de consommateurs."]
       Q["2. On ne perd aucun message<br/>On ne dit à Kafka qu'on a bien reçu<br/>qu'une fois le message en sécurité.<br/>Si le composant tombe avant,<br/>Kafka nous le redonne au redémarrage."]
       R["3. On sait où le ranger grâce à son type<br/>Core nous donne le type de l'objet,<br/>et le nom de l'index en découle :<br/>datamart-referentiel-application<br/>pour une application, par exemple.<br/>On ne décide rien nous-mêmes."]
-      TR["Au passage, on note qu'on a traité<br/>ce message : son type, son identifiant,<br/>sa version, les dates."]
+      TR["6. On note ce qu'est devenu chaque message :<br/>écrit, ignoré ou refusé,<br/>avec son type, son identifiant,<br/>sa version et les dates."]
       E["4. On envoie la fiche à Elasticsearch<br/>avec son identifiant et son numéro de version.<br/>On envoie par petits paquets (API bulk),<br/>très vite après l'arrivée du message.<br/>Ce délai se règle selon le temps réel qu'on vise."]
       A{"5. Elasticsearch<br/>nous répond,<br/>fiche par fiche"}
       OK["Le plus souvent, tout va bien :<br/>la nouvelle fiche remplace l'ancienne."]
       W["Elasticsearch avait déjà plus récent (409) :<br/>il garde sa fiche et on ne fait rien.<br/>C'est normal, et c'est ce qui nous protège<br/>d'un message arrivé en retard (external_gte)."]
       RT["Elasticsearch ne répond pas :<br/>on réessaie jusqu'à ce que ça passe.<br/>Le message n'est pas perdu."]
-      FR["Elasticsearch refuse la fiche (400 ou 404) :<br/>un champ n'a pas le bon type, le type d'objet<br/>est inconnu, la version manque...<br/>On met la fiche de côté,<br/>avec la raison du refus."]
+      FR["Elasticsearch refuse la fiche (400, 403 ou 404) :<br/>un champ n'a pas le bon type, le type d'objet<br/>est inconnu, la version manque...<br/>On met la fiche de côté,<br/>avec la raison du refus."]
       L2["Rejets venus d'Elasticsearch :<br/>on reprend les fiches refusées,<br/>avec la raison du refus et le message d'origine,<br/>et on les marque « origine : elasticsearch »."]
       L3["Rejets venus de Core :<br/>on les récupère tels quels,<br/>et on les marque « origine : core »."]
       L --> Q --> R --> E --> A
-      R --> TR
       A --> OK
       A --> W
       A --> RT
       A --> FR
       RT -. "nouvel essai" .-> E
       FR --> L2
+      FR --> TR
+      W --> TR
+      OK --> TR
     end
 
     subgraph ES["Elasticsearch 8.19.14"]
@@ -40,7 +42,7 @@ flowchart TB
         I3[("datamart-referentiel-societe<br/>pointe vers -societe-v1, mode lookup")]
         I4[("datamart-referentiel-site<br/>pointe vers -site-v1, mode lookup")]
       end
-      IS[("datamart-suivi-chargements<br/>une ligne par message traité")]
+      IS[("datamart-suivi-chargements<br/>une ligne par message traité,<br/>avec ce qu'il est devenu")]
       IR[("datamart-rejets<br/>Tous les rejets au même endroit.<br/>Le champ origine dit<br/>d'où vient le problème.")]
     end
 
@@ -52,8 +54,8 @@ flowchart TB
     end
 
     subgraph TRAIT["Qui corrige ?"]
-      PR["LE PROPRIÉTAIRE DU RÉFÉRENTIEL<br/>Rejet d'origine core : la donnée est en cause.<br/>Il corrige la valeur dans Galaxie Core,<br/>qui renvoie la fiche."]
-      ED["L'ÉQUIPE DATAMART<br/>Rejet d'origine elasticsearch : la structure est en cause.<br/>On corrige le mapping ou le composant,<br/>puis on demande à Core de republier."]
+      PR["LE PROPRIÉTAIRE DU RÉFÉRENTIEL<br/>Rejet d'origine core, ou donnée en cause :<br/>Il corrige la valeur dans Galaxie Core,<br/>qui renvoie la fiche."]
+      ED["L'ÉQUIPE DATAMART<br/>Rejet d'origine elasticsearch : on regarde la raison.<br/>Si c'est notre structure, on corrige le mapping<br/>et on demande à Core de republier.<br/>Si c'est la donnée, on renvoie vers Core."]
     end
 
     T1 -- "lecture en continu" --> L
@@ -118,7 +120,7 @@ flowchart TB
 
   subgraph NOTES["À SAVOIR"]
     direction LR
-    N4["QUI CONTRÔLE QUOI ?<br/>Core vérifie le format et choisit le type d'objet.<br/>On ne refait pas ce travail.<br/>Si un message anormal passe quand même,<br/>Elasticsearch le refuse et il finit dans nos rejets :<br/>le composant n'a le droit d'écrire<br/>que dans les quatre alias."]
+    N4["QUI CONTRÔLE QUOI ?<br/>Core vérifie le format et choisit le type d'objet.<br/>On ne refait pas ce travail.<br/>Si un message anormal passe quand même,<br/>Elasticsearch le refuse et il finit dans nos rejets :<br/>le composant n'a le droit d'écrire<br/>que dans les index du datamart, et il ne peut<br/>pas en créer de nouveaux."]
     N2["ET SI LE COMPOSANT TOMBE ?<br/>Au redémarrage, Kafka lui redonne les messages<br/>qu'il n'avait pas fini de traiter.<br/>Un message reçu deux fois est sans danger :<br/>la fiche entière remplace l'ancienne,<br/>et la version écarte ce qui est plus ancien."]
     N4 ~~~ N2
   end
