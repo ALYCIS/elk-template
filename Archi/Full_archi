@@ -1,0 +1,162 @@
+%%{init: {"flowchart": {"wrappingWidth": 460, "nodeSpacing": 30, "rankSpacing": 60}}}%%
+flowchart TB
+
+  subgraph MAIN["L'ARCHITECTURE : de Kafka à Kibana"]
+    direction LR
+
+    subgraph KAFKA["Kafka : deux topics écrits par Core, on ne fait que les lire"]
+      T1["LE TOPIC DES RÉFÉRENTIELS<br/>Core y publie un message chaque fois<br/>qu'un objet change, ou quand on lui demande<br/>de tout renvoyer.<br/>Le message contient la fiche entière de l'objet,<br/>son type, et juste ce qu'il faut des objets liés<br/>(identifiant, code, libellé).<br/>Core a déjà vérifié le format :<br/>tout ce qui arrive ici est valide."]
+      T2["LE TOPIC DES REJETS DE CORE<br/>Quand Core refuse un message parce qu'il est<br/>mal formé, il le dépose ici avec la raison.<br/>Ces messages ne passent jamais<br/>par le topic des référentiels."]
+    end
+
+    subgraph INTEG["Le composant d'intégration"]
+      L["1. On écoute le topic en permanence<br/>Dès qu'un message arrive, on le prend.<br/>On ne fait que lire, avec notre propre<br/>groupe de consommateurs."]
+      Q["2. On met le message à l'abri<br/>On l'écrit tout de suite sur disque,<br/>puis on dit à Kafka qu'on l'a bien reçu.<br/>Si le composant tombe, rien n'est perdu :<br/>il repart de là au redémarrage.<br/>(Le disque est un volume persistant.)"]
+      R["3. On sait où le ranger grâce à son type<br/>Core nous donne le type de l'objet,<br/>et le nom de l'index en découle :<br/>datamart-referentiel-application<br/>pour une application, par exemple.<br/>On ne décide rien nous-mêmes."]
+      TR["Au passage, on note qu'on a traité<br/>ce message : son type, son identifiant,<br/>sa version, les dates."]
+      E["4. On envoie la fiche à Elasticsearch<br/>avec son identifiant et son numéro de version.<br/>On envoie par petits paquets (API bulk),<br/>très vite après l'arrivée du message.<br/>Ce délai se règle selon le temps réel qu'on vise."]
+      A{"5. Elasticsearch<br/>nous répond,<br/>fiche par fiche"}
+      OK["Le plus souvent, tout va bien :<br/>la nouvelle fiche remplace l'ancienne."]
+      W["Elasticsearch avait déjà plus récent (409) :<br/>il garde sa fiche et on ne fait rien.<br/>C'est normal, et c'est ce qui nous protège<br/>d'un message arrivé en retard (external_gte)."]
+      RT["Elasticsearch ne répond pas :<br/>on réessaie jusqu'à ce que ça passe.<br/>Le message attend à l'abri."]
+      FR["Elasticsearch refuse la fiche (400 ou 404) :<br/>un champ n'a pas le bon type, le type d'objet<br/>est inconnu, la version manque...<br/>On met la fiche de côté sur disque,<br/>dans un espace limité que l'on surveille."]
+      L2["Rejets venus d'Elasticsearch :<br/>on reprend les fiches refusées,<br/>avec la raison du refus et le message d'origine,<br/>et on les marque « origine : elasticsearch »."]
+      L3["Rejets venus de Core :<br/>on les récupère tels quels,<br/>et on les marque « origine : core »."]
+      L --> Q --> R --> E --> A
+      R --> TR
+      A --> OK
+      A --> W
+      A --> RT
+      A --> FR
+      RT -. "nouvel essai" .-> E
+      FR --> L2
+    end
+
+    subgraph ES["Elasticsearch 8.19.14"]
+      subgraph REF["Les référentiels : un alias par objet métier, qui pointe vers un index versionné"]
+        direction LR
+        I1[("datamart-referentiel-application<br/>pointe vers -application-v1")]
+        I2[("datamart-referentiel-organisation<br/>pointe vers -organisation-v1, mode lookup")]
+        I3[("datamart-referentiel-societe<br/>pointe vers -societe-v1, mode lookup")]
+        I4[("datamart-referentiel-site<br/>pointe vers -site-v1, mode lookup")]
+      end
+      IS[("datamart-suivi-chargements<br/>une ligne par message traité")]
+      IR[("datamart-rejets<br/>Tous les rejets au même endroit.<br/>Le champ origine dit<br/>d'où vient le problème.")]
+    end
+
+    subgraph KIB["Kibana 8.19.14"]
+      D["Les utilisateurs cherchent et consultent<br/>les référentiels dans des tableaux de bord.<br/>Une fiche est visible moins d'une seconde<br/>après son écriture."]
+      X["Ils exportent en CSV.<br/>Quand il faut le détail d'un objet lié,<br/>on fait une jointure (LOOKUP JOIN)."]
+      S["LE TABLEAU DE BORD QUALITÉ<br/>On y suit la fraîcheur (date du dernier message<br/>reçu, par référentiel), le volume écrit,<br/>et le taux de rejet par origine et par raison.<br/>On y vérifie aussi que rien ne s'est perdu :<br/>messages lus = écrits + rejetés + ignorés car plus anciens."]
+      AL["LES ALERTES<br/>On est prévenu quand plus aucun message n'arrive<br/>depuis trop longtemps, quand il y a trop de rejets,<br/>quand le volume est anormal, ou quand l'espace<br/>des rejets du composant est presque plein."]
+    end
+
+    subgraph TRAIT["Qui corrige ?"]
+      PR["LE PROPRIÉTAIRE DU RÉFÉRENTIEL<br/>Rejet d'origine core : la donnée est en cause.<br/>Il corrige la valeur dans Galaxie Core,<br/>qui renvoie la fiche."]
+      ED["L'ÉQUIPE DATAMART<br/>Rejet d'origine elasticsearch : la structure est en cause.<br/>On corrige le mapping ou le composant,<br/>puis on demande à Core de republier."]
+    end
+
+    T1 -- "lecture en continu" --> L
+    T2 -- "lecture en continu" --> L3
+    OK --> REF
+    TR --> IS
+    L3 --> IR
+    L2 --> IR
+    REF --> D
+    REF --> X
+    IS --> S
+    IR --> S
+    IS --> AL
+    IR --> AL
+    AL -- "notification" --> PR
+    AL -- "notification" --> ED
+  end
+
+  subgraph EVOL["QUAND LE MODÈLE ÉVOLUE : trois cas, sans interruption du service"]
+    direction LR
+    START(["Core fait évoluer<br/>un objet du référentiel"])
+
+    subgraph CAS3["CAS 3 : un champ arrive sans avoir été annoncé"]
+      direction LR
+      C0["Un message contient un champ<br/>que l'index ne connaît pas."]
+      C1["En DEV et en recette, on est strict :<br/>la fiche est rejetée et apparaît<br/>dans datamart-rejets.<br/>On voit l'écart avant la production."]
+      C2["En production, on n'arrête pas le flux :<br/>la fiche est écrite normalement.<br/>Le champ inconnu est conservé,<br/>mais on ne peut pas encore chercher dessus."]
+      C4["On le repère dans Kibana :<br/>le numéro de format de la fiche<br/>dépasse celui qu'on connaît."]
+      C5(["On régularise<br/>comme au cas 1,<br/>à partir de l'étape 2."])
+      C0 -- "en DEV et en recette" --> C1
+      C0 -- "en production" --> C2
+      C1 --> C5
+      C2 --> C4 --> C5
+    end
+
+    subgraph CAS2["CAS 2 : un champ existant change de type"]
+      direction LR
+      B1["1. Core nous prévient<br/>et augmente le numéro de format."]
+      B2["2. On crée un nouvel index (v2)<br/>avec la nouvelle définition."]
+      B3["3. On recopie v1 vers v2<br/>en gardant les versions.<br/>Pendant ce temps, le flux<br/>écrit toujours dans v1."]
+      B4["4. On bascule l'alias de v1 vers v2,<br/>en une seule opération.<br/>Le flux écrit maintenant dans v2,<br/>personne ne voit de coupure."]
+      B5["5. On recopie une dernière fois<br/>les fiches modifiées entre-temps.<br/>Seules les plus récentes passent."]
+      B7(["v2 est en service.<br/>On garde v1,<br/>puis on l'archive."])
+      B1 --> B2 --> B3 --> B4 --> B5 --> B7
+    end
+
+    subgraph CAS1["CAS 1 : Core ajoute un champ"]
+      direction LR
+      A1["1. Core nous prévient<br/>avant d'envoyer le champ,<br/>et augmente le numéro de format<br/>(schema_version)."]
+      A2["2. On ajoute le champ<br/>à la définition de l'index,<br/>dans Git, puis on la déploie<br/>par un appel d'API.<br/>L'index n'est pas reconstruit."]
+      A4["3. Core commence à envoyer le champ.<br/>Les fiches modifiées le reçoivent<br/>tout de suite, les autres<br/>sont encore vides."]
+      A5["4. Core renvoie tous les objets du type :<br/>il parcourt sa base, refabrique chaque message<br/>avec le nouveau champ, et le publie<br/>dans le topic des référentiels."]
+      A6["5. Notre composant traite ces messages<br/>comme les autres : chaque fiche est remplacée.<br/>Une version identique est acceptée."]
+      A7(["Le champ est rempli<br/>sur toutes les fiches.<br/>On le vérifie dans Kibana<br/>grâce au numéro de format."])
+      A1 --> A2 --> A4 --> A5 --> A6 --> A7
+    end
+
+    START -- "rien d'annoncé" --> C0
+    START -- "un type qui change" --> B1
+    START -- "un champ en plus" --> A1
+  end
+
+  subgraph NOTES["À SAVOIR"]
+    direction LR
+    N4["QUI CONTRÔLE QUOI ?<br/>Core vérifie le format et choisit le type d'objet.<br/>On ne refait pas ce travail.<br/>Si un message anormal passe quand même,<br/>Elasticsearch le refuse et il finit dans nos rejets :<br/>le composant n'a le droit d'écrire<br/>que dans les quatre alias."]
+    N2["ET SI LE COMPOSANT TOMBE ?<br/>Au redémarrage, il reprend ce qu'il avait mis à l'abri.<br/>Au pire, on relit Kafka. C'est sans danger :<br/>la fiche entière remplace l'ancienne,<br/>et la version écarte ce qui est plus ancien."]
+    N4 ~~~ N2
+  end
+
+  MAIN ~~~ EVOL
+  EVOL ~~~ NOTES
+
+  classDef kafka fill:#FFE8CC,stroke:#D9730D,color:#3D2200
+  classDef etape fill:#E3F0FF,stroke:#2F6FB7,color:#0F2A4A
+  classDef ok fill:#DDF3E1,stroke:#2E8B47,color:#12381E
+  classDef attention fill:#FFF4C2,stroke:#B38B00,color:#3D3000
+  classDef rejet fill:#FBDCDC,stroke:#C23B3B,color:#4A1212
+  classDef index fill:#E9E2F8,stroke:#6B4FB3,color:#261A4A
+  classDef kibana fill:#D9F2F2,stroke:#1F8A8A,color:#0C3535
+  classDef acteur fill:#F3E8FD,stroke:#8A4FC7,color:#2D1450
+  classDef note fill:#FFFFFF,stroke:#555555,color:#222222,stroke-dasharray: 4 3
+  classDef neutre fill:#FFFFFF,stroke:#555555,color:#222222
+
+  class T1,A1,A4,A5,B1,C0 kafka
+  class L,Q,R,E,A,TR,A2,A6,B2 etape
+  class OK,A7,B7,C5 ok
+  class W,RT,C2,C4 attention
+  class T2,FR,L2,L3,IR,C1 rejet
+  class I1,I2,I3,I4,IS,B3,B4,B5 index
+  class D,X,S,AL kibana
+  class PR,ED acteur
+  class N2,N4 note
+  class START neutre
+
+  style MAIN fill:#FFFFFF,stroke:#888888
+  style EVOL fill:#FFFFFF,stroke:#888888
+  style NOTES fill:#FAFAFA,stroke:#999999
+  style KAFKA fill:#FFF7EE,stroke:#D9730D
+  style INTEG fill:#F5F9FF,stroke:#2F6FB7
+  style ES fill:#F7F4FD,stroke:#6B4FB3
+  style REF fill:#FFFFFF,stroke:#B9A8E3
+  style KIB fill:#F0FAFA,stroke:#1F8A8A
+  style TRAIT fill:#FBF6FF,stroke:#8A4FC7
+  style CAS1 fill:#F4FBF5,stroke:#2E8B47
+  style CAS2 fill:#F7F4FD,stroke:#6B4FB3
+  style CAS3 fill:#FFFBEA,stroke:#B38B00
